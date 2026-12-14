@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { db } from "../firebaseConfig";
-import { collection, addDoc, getDocs } from "firebase/firestore";
+import { collection, addDoc, getDocs, serverTimestamp } from "firebase/firestore";
 import Swal from "sweetalert2";
 import "jquery-ui-dist/jquery-ui";
 import $ from "jquery";
@@ -81,12 +81,13 @@ const TomarPrecios = () => {
         tipo,
         nro: producto.nro,
         ean: String(producto.ean || "").replace(/\s+/g, ""),
-        sucursal: SUCURSAL_NRO
+        sucursal: SUCURSAL_NRO,
+        creadoEn: serverTimestamp()
       });
 
       setDescripcion("");
       setCantidad(1);
-      setTipo("Semáforo");
+      setTipo("Peroquet");
     } catch (error) {
       console.error(error);
       Swal.fire("Error", "No se pudo guardar", "error");

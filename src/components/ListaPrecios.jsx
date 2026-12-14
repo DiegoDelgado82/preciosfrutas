@@ -1,15 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { collection, deleteDoc, doc, getDocs, onSnapshot, updateDoc } from "firebase/firestore";
 import { db } from "../firebaseConfig";
 import Swal from "sweetalert2";
 import * as XLSX from "xlsx";
+import { copiarTexto } from "../utils/clipboard";
+import { obtenerFechasDeCreacion } from "../utils/ordenPrecios";
 
-const EditIcon = () => (
-  <svg aria-hidden="true" viewBox="0 0 16 16" focusable="false">
-    <path d="M12.15.85a1.2 1.2 0 0 1 1.7 0l1.3 1.3a1.2 1.2 0 0 1 0 1.7L6.5 12.5 3 13l.5-3.5L12.15.85Zm-1.3 2.7 1.6 1.6.95-.95-1.6-1.6-.95.95ZM5 10.15l-.18 1.03 1.03-.18 5.54-5.54-1.6-1.6L5 10.15Z" />
-    <path d="M2 3h5V1.5H2A1.5 1.5 0 0 0 .5 3v11A1.5 1.5 0 0 0 2 15h11a1.5 1.5 0 0 0 1.5-1.5v-5H13v5H2V3Z" />
-  </svg>
-);
+const aplicarCambiosPendientes = (precios, cambios) => precios.map((precio) => ({
+  ...precio,
+  ...Object.fromEntries(Object.entries(cambios.get(precio.id) || {})
+    .map(([campo, cambio]) => [campo, cambio.valor]))
+}));
+
+const esCantidadValida = (valor) => valor !== "" && Number.isInteger(Number(valor)) && Number(valor) >= 1;
 
 const DeleteIcon = () => (
   <svg aria-hidden="true" viewBox="0 0 16 16" focusable="false">
@@ -25,39 +28,139 @@ const DownloadIcon = () => (
 );
 
 const ListaPrecios = () => {
-  const [precios, setPrecios] = useState([]);
+  const [registros, setRegistros] = useState([]);
+  const [fechasDeCreacion, setFechasDeCreacion] = useState({});
+  const [errorOrden, setErrorOrden] = useState(false);
+  const [borradoresCantidad, setBorradoresCantidad] = useState({});
   const [eliminandoTodos, setEliminandoTodos] = useState(false);
+  const preciosConfirmados = useRef([]);
+  const cambiosPendientes = useRef(new Map());
+  const versionesConfirmadas = useRef(new Map());
+  const siguienteVersion = useRef(0);
+
+  const precios = useMemo(() => {
+    const fecha = (precio) => precio.creadoEn?.toMillis?.() ?? fechasDeCreacion[precio.id] ?? 0;
+    return [...registros].sort((a, b) => fecha(a) - fecha(b));
+  }, [registros, fechasDeCreacion]);
 
   useEffect(() => {
+    let activo = true;
+    let consultandoFechas = false;
+    const idsConsultados = new Set();
+
+    const cargarFechasAnteriores = async () => {
+      const sinFecha = preciosConfirmados.current.filter((precio) =>
+        !precio.creadoEn && !idsConsultados.has(precio.id)
+      );
+      if (!activo || consultandoFechas || sinFecha.length === 0) return;
+
+      consultandoFechas = true;
+      sinFecha.forEach((precio) => idsConsultados.add(precio.id));
+      try {
+        const fechas = await obtenerFechasDeCreacion(db);
+        Object.keys(fechas).forEach((id) => idsConsultados.add(id));
+        if (activo) {
+          setFechasDeCreacion((anteriores) => ({ ...anteriores, ...fechas }));
+          setErrorOrden(false);
+        }
+      } catch (error) {
+        console.error(error);
+        if (activo) setErrorOrden(true);
+      } finally {
+        consultandoFechas = false;
+        // Una pestaña anterior puede haber agregado registros mientras consultábamos.
+        if (activo) cargarFechasAnteriores();
+      }
+    };
+
     const unsubscribe = onSnapshot(collection(db, "precios_faltantes"), (snapshot) => {
       const lista = snapshot.docs.map((docSnap) => ({
         id: docSnap.id,
-        ...docSnap.data()
+        ...docSnap.data({ serverTimestamps: "estimate" })
       }));
-      setPrecios(lista);
+      const anteriores = new Map(preciosConfirmados.current.map((precio) => [precio.id, precio]));
+      preciosConfirmados.current = lista.map((precio) => {
+        const anterior = anteriores.get(precio.id);
+        const pendientes = cambiosPendientes.current.get(precio.id);
+        if (!anterior || !pendientes) return precio;
+
+        // Los eventos locales de Firestore todavía pueden contener cambios sin confirmar.
+        const confirmado = { ...precio };
+        Object.keys(pendientes).forEach((campo) => { confirmado[campo] = anterior[campo]; });
+        return confirmado;
+      });
+      setRegistros(aplicarCambiosPendientes(preciosConfirmados.current, cambiosPendientes.current));
+
+      cargarFechasAnteriores();
     });
 
-    return () => unsubscribe();
+    return () => {
+      activo = false;
+      unsubscribe();
+    };
   }, []);
 
-  const handleEditar = async (id, index) => {
-    const cantidad = parseInt(document.getElementById(`cantidad-${index}`).value, 10);
-    const tipo = document.getElementById(`tipo-${index}`).value;
+  const handleActualizar = async (id, campo, valor) => {
+    const precio = preciosConfirmados.current.find((registro) => registro.id === id);
+    if (!precio) return;
+    const pendientes = cambiosPendientes.current.get(id) || {};
+    const valorActual = pendientes[campo]?.valor ?? precio[campo];
+    if (valorActual === valor) return;
 
-    if (cantidad < 1) {
-      Swal.fire("Error", "La cantidad debe ser mayor a 0", "error");
-      return;
+    const version = ++siguienteVersion.current;
+    cambiosPendientes.current.set(id, { ...pendientes, [campo]: { valor, version } });
+    setRegistros(aplicarCambiosPendientes(preciosConfirmados.current, cambiosPendientes.current));
+
+    const quitarPendiente = () => {
+      const actuales = cambiosPendientes.current.get(id);
+      if (actuales?.[campo]?.version !== version) return false;
+      delete actuales[campo];
+      if (Object.keys(actuales).length === 0) cambiosPendientes.current.delete(id);
+      return true;
+    };
+
+    try {
+      await updateDoc(doc(db, "precios_faltantes", id), { [campo]: valor });
+      const clave = `${id}:${campo}`;
+      if (version > (versionesConfirmadas.current.get(clave) || 0)) {
+        versionesConfirmadas.current.set(clave, version);
+        preciosConfirmados.current = preciosConfirmados.current.map((registro) =>
+          registro.id === id ? { ...registro, [campo]: valor } : registro
+        );
+      }
+      quitarPendiente();
+    } catch (error) {
+      console.error(error);
+      if (quitarPendiente()) {
+        if (campo === "cantidad") {
+          setBorradoresCantidad((anteriores) => {
+            if (Number(anteriores[id]) !== valor) return anteriores;
+            const nuevos = { ...anteriores };
+            delete nuevos[id];
+            return nuevos;
+          });
+        }
+        Swal.fire("Error", "No se pudo guardar el cambio. Intentá nuevamente.", "error");
+      }
+    } finally {
+      setRegistros(aplicarCambiosPendientes(preciosConfirmados.current, cambiosPendientes.current));
     }
+  };
 
-    const docRef = doc(db, "precios_faltantes", id);
-    await updateDoc(docRef, { cantidad, tipo });
-    Swal.fire({
-      title: "Actualizado",
-      text: "Registro modificado correctamente",
-      icon: "success",
-      timer: 500,
-      showConfirmButton: false
+  const handleCantidad = (id, valor) => {
+    setBorradoresCantidad((anteriores) => ({ ...anteriores, [id]: valor }));
+    if (esCantidadValida(valor)) handleActualizar(id, "cantidad", Number(valor));
+  };
+
+  const handleSalirCantidad = (id, valor) => {
+    setBorradoresCantidad((anteriores) => {
+      const nuevos = { ...anteriores };
+      delete nuevos[id];
+      return nuevos;
     });
+    if (!esCantidadValida(valor)) {
+      Swal.fire("Cantidad inválida", "Ingresá una cantidad entera mayor a 0.", "warning");
+    }
   };
 
   const handleEliminar = async (id) => {
@@ -91,6 +194,31 @@ const ListaPrecios = () => {
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Precios");
     XLSX.writeFile(workbook, "precios_faltantes.xlsx");
+  };
+
+  const handleCopiar = async (tipo) => {
+    const preciosDelTipo = precios.filter((precio) => precio.tipo === tipo);
+    if (preciosDelTipo.length === 0) return;
+
+    const texto = preciosDelTipo
+      .map((precio) => `${precio.ean}\t${precio.cantidad}`)
+      .join("\n");
+
+    try {
+      await copiarTexto(texto);
+      Swal.fire({
+        toast: true,
+        position: "top-end",
+        icon: "success",
+        title: `${tipo} copiado`,
+        showConfirmButton: false,
+        timer: 1500,
+        timerProgressBar: true
+      });
+    } catch (error) {
+      console.error(error);
+      Swal.fire("Error", "No se pudo copiar. Revisá el permiso del portapapeles e intentá nuevamente.", "error");
+    }
   };
 
   const handleEliminarTodos = async () => {
@@ -150,6 +278,18 @@ const ListaPrecios = () => {
         <h4>Precios cargados</h4>
 
         <div className="price-list-tools">
+          {["Peroquet", "A4"].map((tipo) => (
+            <button
+              key={tipo}
+              type="button"
+              className="btn btn-sm btn-outline-primary"
+              onClick={() => handleCopiar(tipo)}
+              disabled={!precios.some((precio) => precio.tipo === tipo)}
+              title={`Copiar EAN y cantidad de ${tipo} para Genesix`}
+            >
+              Copiar {tipo}
+            </button>
+          ))}
           <button
             type="button"
             className="btn btn-sm btn-success"
@@ -173,6 +313,12 @@ const ListaPrecios = () => {
         </div>
       </div>
 
+      {errorOrden && (
+        <p className="text-warning small" role="status">
+          No se pudo recuperar el orden de los registros anteriores. Recargá la página para reintentar.
+        </p>
+      )}
+
       {precios.length === 0 ? (
         <p className="text-muted">No hay precios cargados aun.</p>
       ) : (
@@ -193,7 +339,7 @@ const ListaPrecios = () => {
               </tr>
             </thead>
             <tbody>
-              {precios.map((p, index) => (
+              {precios.map((p) => (
                 <tr key={p.id}>
                   <td>
                     <strong>{p.ean}</strong>
@@ -203,14 +349,24 @@ const ListaPrecios = () => {
                   <td>
                     <input
                       type="number"
-                      id={`cantidad-${index}`}
+                      id={`cantidad-${p.id}`}
                       className="form-control"
-                      defaultValue={p.cantidad}
+                      aria-label={`Cantidad de ${p.descripcion}`}
+                      value={borradoresCantidad[p.id] ?? p.cantidad}
+                      onChange={(e) => handleCantidad(p.id, e.target.value)}
+                      onBlur={(e) => handleSalirCantidad(p.id, e.target.value)}
                       min="1"
+                      step="1"
                     />
                   </td>
                   <td>
-                    <select id={`tipo-${index}`} className="form-select" defaultValue={p.tipo}>
+                    <select
+                      id={`tipo-${p.id}`}
+                      className="form-select"
+                      aria-label={`Tipo de ${p.descripcion}`}
+                      value={p.tipo}
+                      onChange={(e) => handleActualizar(p.id, "tipo", e.target.value)}
+                    >
                       <option value="A4">A4</option>
                       <option value="Semáforo">Semáforo</option>
                       <option value="Imágen">Imágen</option>
@@ -218,15 +374,6 @@ const ListaPrecios = () => {
                     </select>
                   </td>
                   <td className="price-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-success icon-button"
-                      onClick={() => handleEditar(p.id, index)}
-                      title="Guardar cambios"
-                      aria-label={`Guardar cambios de ${p.descripcion}`}
-                    >
-                      <EditIcon />
-                    </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-danger icon-button"

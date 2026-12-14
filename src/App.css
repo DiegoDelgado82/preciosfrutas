@@ -82,6 +82,7 @@
 .price-list-heading {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
@@ -95,6 +96,7 @@
 
 .price-list-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
 }
@@ -142,7 +144,7 @@
 }
 
 .prices-table .actions-column {
-  width: 80px;
+  width: 46px;
 }
 
 .prices-table thead {
@@ -200,10 +202,6 @@
   white-space: nowrap;
 }
 
-.price-actions .icon-button + .icon-button {
-  margin-left: 0.25rem;
-}
-
 .icon-button {
   width: 32px;
   height: 32px;
@@ -235,7 +233,7 @@
   }
 
   .prices-table .actions-column {
-    width: 62px;
+    width: 36px;
   }
 
   .prices-table th,
@@ -270,10 +268,6 @@
     padding: 0.3rem;
   }
 
-  .price-actions .icon-button + .icon-button {
-    margin-left: 0.15rem;
-  }
-
   .price-list-heading {
     gap: 0.3rem;
   }
@@ -283,6 +277,7 @@
   }
 
   .price-list-tools {
+    width: 100%;
     gap: 0.2rem;
   }
 
